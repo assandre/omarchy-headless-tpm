@@ -53,6 +53,8 @@ A TPM enrollment can also stop working if its policy no longer matches platform 
 4. If the token-only test fails with a policy mismatch, confirm that the machine is in the intended firmware and Secure Boot state before adding a replacement enrollment. Keep the passphrase slot and repeat the token-only test after enrollment. Unattended unlock trades the protection of a user-entered secret for hands-off boot. Its protection against physical tampering depends on the platform's verified boot chain and TPM policy. [systemd TPM2 enrollment documentation](https://www.freedesktop.org/software/systemd/man/latest/systemd-cryptenroll.html)
 5. Select the staged image for a supervised reboot. Confirm that the drive unlocks without typing a passphrase, that the local screen reaches `tty1`, and that SSH or the expected network service is reachable before any local login. Use the existing manual-unlock entry if the test fails. Promote the new entry only after a successful test, then verify the effective build configuration and repeat the boot check after kernel or bootloader updates.
 
-## Scope
+## Validation
 
-The diagnostic and temporary UKI build have been exercised on an Omarchy host. Live boot validation is pending. The procedure requires verifying the actual image, boot configuration and recovery path on the target system. [Omarchy security documentation](https://omarchy.org/manual/security/)
+- On an Omarchy host, an independently staged systemd UKI booted without a disk passphrase. The journal showed `tty1` and SSH started before the first local login. The desktop started later when launched manually.
+- The script's diagnostic and temporary UKI build were exercised on the host. Limine entry staging and removal were checked with fixtures.
+- Verify the default boot entry separately after promotion and repeat the check after kernel or bootloader updates. The script prepares a supervised test boot. [Omarchy security documentation](https://omarchy.org/manual/security/)
