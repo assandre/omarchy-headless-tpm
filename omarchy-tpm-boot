@@ -1,0 +1,269 @@
+#!/usr/bin/env python3
+"""Check or stage TPM unlock for an Omarchy Limine UKI."""
+
+import argparse
+import fcntl
+import hashlib
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+BOOT = Path("/boot")
+CONFIG = BOOT / "limine.conf"
+EFI = BOOT / "EFI/Linux"
+DEFAULT_IMAGE = EFI / "omarchy_linux-omarchy.efi"
+TEST_IMAGE = EFI / "omarchy_tpm_unlock_test.efi"
+TEST_TITLE = "/Omarchy TPM unlock test"
+BEGIN = "# omarchy-tpm-boot begin"
+END = "# omarchy-tpm-boot end"
+DEVICE = "/dev/mapper/root"
+REQUIRED = (
+    "usr/lib/systemd/system-generators/systemd-cryptsetup-generator",
+    "usr/lib/cryptsetup/libcryptsetup-token-systemd-tpm2.so",
+    "usr/lib/systemd/system/omarchy-snapshot-overlay.service",
+)
+HOOKS = """
+case " ${HOOKS[*]} " in
+  " base udev plymouth keyboard autodetect microcode modconf kms keymap consolefont block encrypt filesystems fsck btrfs-overlayfs "|" base udev plymouth keyboard autodetect microcode modconf kms keymap consolefont block encrypt filesystems fsck btrfs-overlayfs resume ")
+    HOOKS=(base systemd plymouth autodetect microcode modconf kms keyboard sd-vconsole block sd-encrypt filesystems fsck sd-btrfs-overlayfs)
+    ;;
+  " base systemd plymouth autodetect microcode modconf kms keyboard sd-vconsole block sd-encrypt filesystems fsck sd-btrfs-overlayfs ") ;;
+  *)
+    printf '%s\\n' 'Unsupported mkinitcpio hook list. Inspect the active configuration before building.' >&2
+    return 1
+    ;;
+esac
+"""
+
+
+class BootError(Exception):
+    """The host or boot configuration does not meet the script's assumptions."""
+
+
+def run(*args, capture=False, check=True, input_text=None):
+    return subprocess.run(
+        args, check=check, text=True, input=input_text,
+        stdout=subprocess.PIPE if capture else None,
+    )
+
+
+def current_config():
+    if not os.path.ismount(BOOT):
+        raise BootError("/boot must be a mounted EFI system partition.")
+    if run("findmnt", "-n", "-o", "FSTYPE", "--mountpoint", str(BOOT), capture=True).stdout.strip() != "vfat":
+        raise BootError("/boot must be a mounted FAT EFI system partition.")
+    return CONFIG.read_text()
+
+
+def default_cmdline(config):
+    matches = []
+    for entry in re.split(r"(?m)(?=^[ \t]*/+[^/\n])", config):
+        if not re.search(r"(?m)^\s*path: boot\(\):/EFI/Linux/omarchy_linux-omarchy\.efi(?:#[0-9a-f]{128})?\s*$", entry):
+            continue
+        if not re.search(r"(?m)^\s*protocol: efi\s*$", entry):
+            continue
+        matches.extend(re.findall(r"(?m)^[ \t]*cmdline:[ \t]+([^\n]+)$", entry))
+    if len(matches) != 1:
+        raise BootError("Expected one standard Omarchy linux-omarchy Limine UKI entry.")
+    return matches[0].strip()
+
+
+def root_volume():
+    root = run("findmnt", "-n", "-o", "SOURCE,FSTYPE", "--target", "/", capture=True).stdout.strip()
+    if not re.fullmatch(r"/dev/mapper/root(?:\[/[^\]]*\])?\s+btrfs", root):
+        raise BootError("Expected Btrfs root mounted from /dev/mapper/root.")
+    dev_id = Path(DEVICE).stat().st_rdev
+    slaves = Path("/sys/dev/block", f"{os.major(dev_id)}:{os.minor(dev_id)}", "slaves")
+    parents = list(slaves.iterdir())
+    if len(parents) != 1:
+        raise BootError("Cannot identify a single backing device for /dev/mapper/root.")
+    device = f"/dev/{parents[0].name}"
+    run("cryptsetup", "isLuks", "--type", "luks2", device)
+    uuid = run("cryptsetup", "luksUUID", device, capture=True).stdout.strip()
+    if not re.fullmatch(r"[0-9a-f-]{36}", uuid):
+        raise BootError("Could not read the LUKS2 UUID.")
+    return device, uuid
+
+
+def tpm_cmdline(line, uuid):
+    tokens = line.split()
+    if tokens.count(f"rd.luks.name={uuid}=root") != 1 or tokens.count("root=/dev/mapper/root") != 1:
+        raise BootError("The Limine entry does not name the active LUKS root and mapping.")
+    prefix = f"rd.luks.options={uuid}="
+    option = re.compile(r"(?<!\S)" + re.escape(prefix) + r"[^\s]+")
+    matches = option.findall(line)
+    if len(matches) > 1:
+        raise BootError("The Limine entry has duplicate options for the root LUKS device.")
+    options = [] if not matches else matches[0][len(prefix):].split(",")
+    options = [item for item in options if not item.startswith(("tpm2-device=", "token-timeout="))]
+    replacement = prefix + ",".join([*options, "tpm2-device=auto", "token-timeout=10s"])
+    return option.sub(lambda _: replacement, line) if matches else f"{line} {replacement}"
+
+
+def inspect(image, work):
+    ramdisk = work / "initramfs"
+    duplicate = work / "inspect.efi"
+    run("objcopy", "--dump-section", f".initrd={ramdisk}", str(image), str(duplicate))
+    files = run("lsinitcpio", "-l", str(ramdisk), capture=True).stdout.splitlines()
+    files = {path.strip().lstrip("/") for path in files}
+    return [component for component in REQUIRED if component not in files]
+
+
+def token_test(device):
+    return run(
+        "cryptsetup", "open", "--test-passphrase", "--token-only",
+        "--token-type", "systemd-tpm2", device, check=False,
+    ).returncode == 0
+
+
+def doctor(config):
+    default_cmdline(config)
+    device, _ = root_volume()
+    with tempfile.TemporaryDirectory(prefix="omarchy-tpm-doctor-", dir="/var/tmp") as tmp:
+        missing = inspect(DEFAULT_IMAGE, Path(tmp))
+    if missing:
+        print("Standard UKI is missing: " + ", ".join(missing), flush=True)
+    else:
+        print("Standard UKI contains the TPM unlock and snapshot components.", flush=True)
+    if not token_test(device):
+        print("TPM token-only unlock failed.", file=sys.stderr)
+        return 1
+    print("TPM token-only unlock passed.")
+    return int(bool(missing))
+
+
+def build_candidate(line, work):
+    version = os.uname().release
+    if not Path("/usr/lib/modules", version, "vmlinuz").is_file():
+        raise BootError("The running kernel's files are missing. Reboot into the installed kernel first.")
+    with (work / "mkinitcpio.conf").open("w") as config:
+        # Passing --config disables mkinitcpio's own drop-in loader. Source
+        # the same files in version order before adapting the known hook list.
+        dropins = [str(path) for path in Path("/etc/mkinitcpio.conf.d").glob("*.conf") if path.is_file()]
+        ordered = run("env", "LC_ALL=C.UTF-8", "sort", "-zV", capture=True, input_text="".join(path + "\0" for path in dropins))
+        config.write(Path("/etc/mkinitcpio.conf").read_text())
+        for path in filter(None, ordered.stdout.split("\0")):
+            config.write("\n" + Path(path).read_text() + "\n")
+        config.write(HOOKS)
+    (work / "cmdline").write_text(line + "\n")
+    image = work / "candidate.efi"
+    run(
+        "mkinitcpio", "--config", str(work / "mkinitcpio.conf"), "--kernel", version,
+        "--cmdline", str(work / "cmdline"), "--uki", str(image),
+    )
+    missing = inspect(image, work)
+    if missing:
+        raise BootError("The candidate UKI is missing: " + ", ".join(missing))
+    return image
+
+
+def digest(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "blake2b").hexdigest()
+
+
+def replace_file(destination, write):
+    with tempfile.NamedTemporaryFile(dir=destination.parent, prefix=".omarchy-tpm-", delete=False) as tmp:
+        path = Path(tmp.name)
+        try:
+            write(tmp)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+            os.replace(path, destination)
+        finally:
+            path.unlink(missing_ok=True)
+    run("sync", "-f", str(BOOT))
+
+
+def entry_block(line, checksum):
+    return (
+        f"{BEGIN}\n{TEST_TITLE}\n"
+        "comment: Test TPM disk unlock with the current kernel\n"
+        "protocol: efi\n"
+        f"path: boot():/EFI/Linux/{TEST_IMAGE.name}#{checksum}\n"
+        f"cmdline: {line}\n{END}\n"
+    )
+
+
+def stage(config):
+    secure_boot = Path("/sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c")
+    if secure_boot.read_bytes()[4:] != b"\x00":
+        raise BootError("Staging supports Secure Boot disabled only. Leave Secure Boot settings as configured.")
+    if any(marker in config for marker in (BEGIN, END, TEST_TITLE)) or TEST_IMAGE.exists():
+        raise BootError("A test entry or image already exists. Run unstage before rebuilding.")
+    line = default_cmdline(config)
+    if not DEFAULT_IMAGE.is_file():
+        raise BootError("The standard Omarchy UKI is missing.")
+    device, uuid = root_volume()
+    line = tpm_cmdline(line, uuid)
+    if not token_test(device):
+        raise BootError("TPM token-only unlock failed. Run doctor and verify the enrollment before staging.")
+    with tempfile.TemporaryDirectory(prefix="omarchy-tpm-stage-", dir="/var/tmp") as tmp:
+        candidate = build_candidate(line, Path(tmp))
+        checksum = digest(candidate)
+        if current_config() != config:
+            raise BootError("Limine configuration changed during the build. Run stage again.")
+        with candidate.open("rb") as stream:
+            replace_file(TEST_IMAGE, lambda output: shutil.copyfileobj(stream, output))
+        updated = config + "\n" + entry_block(line, checksum)
+        try:
+            if digest(TEST_IMAGE) != checksum:
+                raise BootError("Test image failed read-back verification.")
+            replace_file(CONFIG, lambda output: output.write(updated.encode()))
+        except (BootError, OSError, subprocess.CalledProcessError):
+            if current_config() == config:
+                TEST_IMAGE.unlink(missing_ok=True)
+            raise
+        if current_config() != updated:
+            raise BootError("The test entry failed read-back verification.")
+    print("Staged 'Omarchy TPM unlock test'. Select it manually in Limine for the next reboot.")
+
+
+def unstage(config):
+    pattern = rf"\n{re.escape(BEGIN)}\n{re.escape(TEST_TITLE)}\n[^\n]+\nprotocol: efi\npath: boot\(\):/EFI/Linux/{re.escape(TEST_IMAGE.name)}#[0-9a-f]{{128}}\ncmdline: [^\n]+\n{re.escape(END)}\n"
+    updated, count = re.subn(pattern, "", config)
+    if count > 1 or any(marker in updated for marker in (BEGIN, END, TEST_TITLE, TEST_IMAGE.name)):
+        raise BootError("The test entry was edited or is referenced elsewhere. Inspect limine.conf before removing it.")
+    if not count and TEST_IMAGE.exists():
+        raise BootError("The reserved test image has no matching entry. Inspect it before removing it.")
+    if count:
+        replace_file(CONFIG, lambda output: output.write(updated.encode()))
+        if current_config() != updated:
+            raise BootError("The removal failed read-back verification.")
+    TEST_IMAGE.unlink(missing_ok=True)
+    run("sync", "-f", str(BOOT))
+    print("No Omarchy TPM test entry or image remains.")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("command", choices=("doctor", "stage", "unstage"))
+    args = parser.parse_args()
+    if os.geteuid() != 0:
+        parser.exit(1, "Run this command with sudo.\n")
+    if os.uname().machine != "x86_64" or not Path("/sys/firmware/efi").is_dir():
+        parser.exit(1, "Expected an x86_64 UEFI system.\n")
+    try:
+        # Share the lock used by Limine's package hooks.
+        with open("/run/lock/boot-partition.lock", "a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            config = current_config()
+            if args.command == "doctor":
+                return doctor(config)
+            if args.command == "stage":
+                stage(config)
+            else:
+                unstage(config)
+    except BlockingIOError:
+        parser.exit(1, "The boot partition is busy. Try again after the update finishes.\n")
+    except (BootError, OSError, subprocess.CalledProcessError) as error:
+        parser.exit(1, f"omarchy-tpm-boot: {error}\n")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

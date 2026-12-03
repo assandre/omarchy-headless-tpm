@@ -1,6 +1,33 @@
 # Headless Omarchy boot with TPM unlock
 
-This project documents how to recover unattended boot on an Omarchy system with a LUKS2 root volume and Limine. On a successful boot, the TPM unlocks the root volume, network services become available, and the local display stays at the `tty1` login prompt until someone signs in. The disk passphrase remains the recovery path.
+This project provides a command-line tool to diagnose and stage a TPM unlock test boot on Omarchy. It targets the standard x86-64 Limine setup with a unified kernel image (UKI) and Btrfs on a LUKS2 root volume. The disk passphrase remains the recovery path.
+
+## Use the script
+
+From the repository directory, review the script and run its help or diagnostics.
+
+```sh
+./omarchy-tpm-boot --help
+sudo ./omarchy-tpm-boot doctor
+```
+
+`doctor` reads the installed Omarchy UKI and tests the enrolled TPM token against the root volume. It exits with an error if either check fails. A UKI can lack TPM support even when the token itself works.
+
+Staging supports the stock Omarchy mkinitcpio hook layout on systems that already have Secure Boot disabled. Before staging, confirm that you have the working disk passphrase, an off-device boot configuration backup, and local access to the Limine menu. If the token test fails, diagnose the TPM policy first. Any new enrollment is a separate manual step.
+
+```sh
+sudo ./omarchy-tpm-boot stage
+```
+
+`stage` requires a working TPM token. It builds and validates a separate UKI for the running kernel and adds **Omarchy TPM unlock test** to Limine. The existing Limine default entry and timeout stay in place. Reboot when ready and select the test entry. Verify that the disk unlocks without typing the passphrase. If the machine is configured for headless use, also verify that it reaches the `tty1` login prompt and that SSH is reachable before signing in. The script leaves desktop and SSH configuration alone.
+
+Use the regular Limine entry to recover if the test fails. Remove the test entry and its image with:
+
+```sh
+sudo ./omarchy-tpm-boot unstage
+```
+
+Stage a fresh test image after kernel updates. This tool is for supervised testing, with permanent boot configuration and kernel update integration left to a separate step.
 
 ## Why an update can bring back the disk prompt
 
@@ -8,7 +35,7 @@ A unified kernel image (UKI) rebuilt with the BusyBox `encrypt` hook can prompt 
 
 A TPM enrollment can also stop working if its policy no longer matches platform measurements. Test for this independently of inspecting the UKI. [systemd-cryptenroll manual](https://www.freedesktop.org/software/systemd/man/latest/systemd-cryptenroll.html)
 
-## Diagnose the boot
+## Diagnose the boot manually
 
 1. Identify the running kernel, boot entry and encrypted backing volume. Use `uname -r`, `bootctl status`, `findmnt /` and `lsblk -o NAME,TYPE,FSTYPE,MOUNTPOINTS`. Confirm the backing volume before running any cryptsetup command.
 2. Inspect the initramfs from the UKI that the boot entry actually uses. The package build log and the current mkinitcpio configuration help explain how it was built. If the UKI embeds its initramfs, extract the `.initrd` section with `objcopy --dump-section` into a temporary directory, supplying a separate output ELF file, then list the extracted image with `lsinitcpio`. The expected components include `systemd-cryptsetup-generator` and `libcryptsetup-token-systemd-tpm2.so`. [mkinitcpio manual](https://man.archlinux.org/man/mkinitcpio.8)
@@ -18,7 +45,7 @@ A TPM enrollment can also stop working if its policy no longer matches platform 
    sudo cryptsetup open --test-passphrase --token-only --token-type systemd-tpm2 /path/to/root-luks-device
    ```
 
-## Stage and test recovery
+## Stage and test recovery manually
 
 1. Verify the existing passphrase, back up the boot files, and store an access-restricted LUKS header backup outside the encrypted root volume. Keep the existing manual-unlock boot entry selectable and have local display, keyboard and recovery media for the first reboot.
 2. Build a separate systemd UKI for the installed kernel. Check the effective hook list after all distribution drop-ins. Start from the running setup, preserving the hooks for hardware, console layout, filesystem and snapshots that your system needs.
@@ -28,4 +55,4 @@ A TPM enrollment can also stop working if its policy no longer matches platform 
 
 ## Scope
 
-These notes describe build and inspection checks. Live boot validation is pending. The procedure requires verifying the actual image, boot configuration and recovery path on the target system. [Omarchy security documentation](https://omarchy.org/manual/security/)
+The diagnostic and temporary UKI build have been exercised on an Omarchy host. Live boot validation is pending. The procedure requires verifying the actual image, boot configuration and recovery path on the target system. [Omarchy security documentation](https://omarchy.org/manual/security/)
